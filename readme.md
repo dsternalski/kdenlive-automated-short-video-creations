@@ -8,7 +8,7 @@
    ![][image1]  
 6) Make sure that the video you saved into the Edits folder is also named in the file and as there is an overlay template, make sure that that is named.  
    ![][image2]  
-7) Next, you want to make sure that you update the render\_dir with where you want to save the shorts (Note: the 2026-12-16-The-Escapists-2 is folder that DOES NOT exist, this script will create that folder\!) and update your kdenlive\_bin folder.  
+7) Next, you want to make sure that you update the render\_dir with where you want to save the shorts (Note: the Festive-Cat folder DOES NOT exist, this script will create that folder\!) and update your kdenlive\_bin folder.  
    ![][image3]  
 8) Next, add your sequences\! In this example there are only two, but you can add as many as you want. Note, I have labelled my sequence names as 001, 002 and 003\.   
    ![][image4]  

@@ -12,7 +12,7 @@ INPUT_FILE = "Edits.kdenlive"   # <-- Your template project filename
 OUTPUT_FILE = "edited.kdenlive"  # <-- New file created by this script
 
 # Use just the filename if it's in the same folder as Edits.kdenlive,
-# or a full path using forward slashes (e.g. "E:/Game Streaming/Videos/new_video.mp4").
+# or a full path using forward slashes (e.g. "<path>/new_video.mp4").
 VIDEO_RESOURCE = "Festive-Cat.mp4"
 OVERLAY_TEMPLATE_NAME = "Overlay"
 
