@@ -1,5 +1,7 @@
+import argparse
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -7,48 +9,161 @@ import subprocess
 import uuid
 import xml.etree.ElementTree as ET
 
-FPS = 30
-INPUT_FILE = "Edits.kdenlive"   # <-- Your template project filename
-OUTPUT_FILE = "edited.kdenlive"  # <-- New file created by this script
-
-# Use just the filename if it's in the same folder as Edits.kdenlive,
-# or a full path using forward slashes (e.g. "<path>/new_video.mp4").
-VIDEO_RESOURCE = "Festive-Cat.mp4"
-OVERLAY_TEMPLATE_NAME = "Overlay"
-
-RENDER_SEQUENCES = True  # Set to False if you only want to build edited.kdenlive
-RENDER_DIR = "<path>/Festive-Cat"
-KDENLIVE_BIN = r"<path>/Kdenlive/bin"
-
-# - "cuts": list of (start, end) timestamps ("HH:MM:SS.mmm", "HH:MM:SS", or "MM:SS")
-# - "text": overlay text (use \n for a new line, or None for no overlay)
-# - "overlay_duration": seconds to show the text (or None to cover the whole sequence)
-SEQUENCES = {
-    "001": {
-        "cuts": [
-            ("00:00:03.000", "00:00:13.000"),
-        ],
-        "text": "Line 1 for clip 001\nLine 2 goes here",
-        "overlay_duration": 5.0,
-    },
-    "002": {
-        "cuts": [
-            ("00:00:00.000", "00:00:07.000"),
-        ],
-        "text": "Overlay for clip 002",
-        "overlay_duration": None,
-    },
-     "003": {
-        "cuts": [
-            ("00:00:10.000", "00:00:18.000"),
-        ],
-        "text": "Overlay for clip 003",
-        "overlay_duration": None,
-    },
-}
+DEFAULT_CONFIG_FILE = "config.json"
+REQUIRED_CONFIG_KEYS = (
+    "fps",
+    "input_file",
+    "output_file",
+    "sequences_file",
+    "video_resource",
+    "sequence_template_name",
+    "overlay_template_name",
+    "render_sequences",
+    "delete_output_project_after_render",
+    "render_dir",
+    "kdenlive_bin",
+    "render_settings",
+)
+REQUIRED_RENDER_SETTINGS_KEYS = (
+    "format",
+    "vcodec",
+    "crf",
+    "preset",
+    "acodec",
+    "audio_bitrate",
+    "pix_fmt",
+    "movflags",
+    "threads",
+)
 
 
-def ts_to_frames(ts: str, fps: int = FPS) -> int:
+def load_config(path: str) -> dict:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Config file not found: {os.path.abspath(path)}\n"
+            "Copy 'config.example.json' to 'config.json' and update your local paths."
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    if not isinstance(config, dict):
+        raise ValueError(f"'{path}' must contain a JSON object of configuration settings.")
+
+    missing = [key for key in REQUIRED_CONFIG_KEYS if key not in config]
+    if missing:
+        raise ValueError(
+            f"Missing required key(s) in '{path}': {', '.join(missing)}. "
+            "See 'config.example.json' for all required fields."
+        )
+
+    fps = config["fps"]
+    if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
+        raise ValueError(f"Config 'fps' must be a positive integer (got {fps!r}).")
+
+    for key in ("render_sequences", "delete_output_project_after_render"):
+        if not isinstance(config[key], bool):
+            raise ValueError(f"Config '{key}' must be true or false.")
+
+    for key in (
+        "input_file",
+        "output_file",
+        "sequences_file",
+        "video_resource",
+        "sequence_template_name",
+        "overlay_template_name",
+        "render_dir",
+        "kdenlive_bin",
+    ):
+        if not isinstance(config[key], str):
+            raise ValueError(f"Config '{key}' must be a string.")
+
+    render_settings = config["render_settings"]
+    if not isinstance(render_settings, dict):
+        raise ValueError("Config 'render_settings' must be a JSON object.")
+
+    missing_render = [
+        key for key in REQUIRED_RENDER_SETTINGS_KEYS if key not in render_settings
+    ]
+    if missing_render:
+        raise ValueError(
+            f"Missing required key(s) in 'render_settings': {', '.join(missing_render)}. "
+            "See 'config.example.json' for all required fields."
+        )
+
+    for key in ("crf", "threads"):
+        val = render_settings[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"Config 'render_settings.{key}' must be a non-negative integer.")
+
+    for key in ("format", "vcodec", "preset", "acodec", "audio_bitrate", "pix_fmt", "movflags"):
+        if not isinstance(render_settings[key], str) or not render_settings[key].strip():
+            raise ValueError(f"Config 'render_settings.{key}' must be a non-empty string.")
+
+    return config
+
+
+def load_sequences(path: str) -> dict:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Sequences JSON file not found: {os.path.abspath(path)}"
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict) or not data:
+        raise ValueError(
+            f"'{path}' must contain a non-empty JSON object mapping sequence names to settings."
+        )
+
+    sequences = {}
+    for seq_name, cfg in data.items():
+        if not isinstance(cfg, dict):
+            raise ValueError(f"Sequence '{seq_name}' must be a JSON object.")
+
+        cuts = cfg.get("cuts")
+        if not isinstance(cuts, list) or not cuts:
+            raise ValueError(
+                f"Sequence '{seq_name}' must have a non-empty 'cuts' list of [start, end] timestamps."
+            )
+
+        parsed_cuts = []
+        for cut in cuts:
+            if (
+                not isinstance(cut, list)
+                or len(cut) != 2
+                or not all(isinstance(ts, str) for ts in cut)
+            ):
+                raise ValueError(
+                    f"Sequence '{seq_name}' has invalid cut {cut!r}; expected [start, end] timestamp strings."
+                )
+            parsed_cuts.append((cut[0], cut[1]))
+
+        text = cfg.get("text")
+        if text is not None and not isinstance(text, str):
+            raise ValueError(
+                f"Sequence '{seq_name}' 'text' must be a string or null."
+            )
+
+        overlay_duration = cfg.get("overlay_duration")
+        if overlay_duration is not None and (
+            isinstance(overlay_duration, bool)
+            or not isinstance(overlay_duration, (int, float))
+            or overlay_duration <= 0
+        ):
+            raise ValueError(
+                f"Sequence '{seq_name}' 'overlay_duration' must be a positive number or null."
+            )
+
+        sequences[seq_name] = {
+            "cuts": parsed_cuts,
+            "text": text,
+            "overlay_duration": overlay_duration,
+        }
+
+    return sequences
+
+
+def ts_to_frames(ts: str, fps: int) -> int:
     parts = [float(p) for p in ts.strip().split(":")]
     if len(parts) == 3:
         secs = parts[0] * 3600 + parts[1] * 60 + parts[2]
@@ -59,7 +174,7 @@ def ts_to_frames(ts: str, fps: int = FPS) -> int:
     return round(secs * fps)
 
 
-def frames_to_ts(frames: int, fps: int = FPS) -> str:
+def frames_to_ts(frames: int, fps: int) -> str:
     frames = max(0, frames)
     total_ms = round((frames / fps) * 1000)
     ms = total_ms % 1000
@@ -71,7 +186,7 @@ def frames_to_ts(frames: int, fps: int = FPS) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
-def frames_to_tc(frames: int, fps: int = FPS) -> str:
+def frames_to_tc(frames: int, fps: int) -> str:
     frames = max(0, frames)
     f = frames % fps
     total_s = frames // fps
@@ -82,11 +197,11 @@ def frames_to_tc(frames: int, fps: int = FPS) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}:{f:02d}"
 
 
-def calc_total_frames(cuts: list[tuple[str, str]]) -> int:
+def calc_total_frames(cuts: list[tuple[str, str]], fps: int) -> int:
     total = 0
     for start, end in cuts:
-        start_f = ts_to_frames(start)
-        end_f = ts_to_frames(end)
+        start_f = ts_to_frames(start, fps)
+        end_f = ts_to_frames(end, fps)
         if end_f <= start_f:
             raise ValueError(f"End time must be after start time: {start} -> {end}")
         total += (end_f - start_f) + 1
@@ -104,11 +219,16 @@ def resolve_video_path(input_file: str, video_resource: str) -> str:
     return path
 
 
-def get_video_frames(video_path: str, sequences: dict, fps: int = FPS) -> int:
+def get_video_frames(
+    video_path: str,
+    sequences: dict,
+    fps: int,
+    kdenlive_bin: str,
+) -> int:
     candidates = [
-        os.path.join(KDENLIVE_BIN, "ffprobe.exe"),
+        os.path.join(kdenlive_bin, "ffprobe.exe") if kdenlive_bin else None,
+        os.path.join(kdenlive_bin, "ffprobe") if kdenlive_bin else None,
         shutil.which("ffprobe"),
-        r"C:\Program Files\kdenlive\bin\ffprobe.exe",
     ]
     ffprobe = next((p for p in candidates if p and os.path.isfile(p)), None)
 
@@ -125,7 +245,7 @@ def get_video_frames(video_path: str, sequences: dict, fps: int = FPS) -> int:
         ).strip()
         return round(float(output) * fps)
 
-    # Fallback if ffprobe isn't installed in a standard location
+    # Fallback if ffprobe isn't available in kdenlive_bin or PATH
     max_end = max(
         ts_to_frames(end, fps)
         for cfg in sequences.values()
@@ -136,11 +256,15 @@ def get_video_frames(video_path: str, sequences: dict, fps: int = FPS) -> int:
 
 
 def create_video_chain(
-    root: ET.Element, video_resource: str, video_path: str, total_frames: int
+    root: ET.Element,
+    video_resource: str,
+    video_path: str,
+    total_frames: int,
+    fps: int,
 ) -> tuple[ET.Element, str]:
     new_id = next_id(root, "chain")
     new_kid = next_kdenlive_id(root)
-    out_ts = frames_to_ts(max(0, total_frames - 1))
+    out_ts = frames_to_ts(max(0, total_frames - 1), fps)
 
     chain = ET.Element("chain", {"id": new_id, "out": out_ts})
     props = {
@@ -214,19 +338,20 @@ def clone_title_producer(
     clip_name: str,
     text: str,
     duration_frames: int,
+    fps: int,
 ) -> tuple[ET.Element, str, str, str]:
     title = copy.deepcopy(base_title)
     new_id = next_id(root, "producer")
     new_kid = next_kdenlive_id(root)
     new_control_uuid = f"{{{uuid.uuid4()}}}"
     new_unique_id = f"{{{uuid.uuid4()}}}"
-    out_ts = frames_to_ts(max(0, duration_frames - 1))
+    out_ts = frames_to_ts(max(0, duration_frames - 1), fps)
 
     title.set("id", new_id)
     title.set("in", "00:00:00.000")
     title.set("out", out_ts)
     set_prop(title, "length", str(duration_frames))
-    set_prop(title, "kdenlive:duration", frames_to_tc(duration_frames))
+    set_prop(title, "kdenlive:duration", frames_to_tc(duration_frames, fps))
     set_prop(title, "kdenlive:clipname", clip_name)
     set_prop(title, "kdenlive:id", new_kid)
     set_prop(title, "kdenlive:control_uuid", new_control_uuid)
@@ -275,17 +400,18 @@ def populate_sequence(
     video_chain_id: str,
     clip_kdenlive_id: str,
     cuts: list[tuple[str, str]],
-    overlay: tuple[str, str, str] | None = None,
+    overlay: tuple[str, str, str] | None,
+    fps: int,
 ) -> str:
     for pl in (a1_playlist, v1_playlist, v2_playlist):
         for child in list(pl):
             if child.tag in ("entry", "blank"):
                 pl.remove(child)
 
-    total_frames = calc_total_frames(cuts)
+    total_frames = calc_total_frames(cuts, fps)
     for start, end in cuts:
-        start_ts = frames_to_ts(ts_to_frames(start))
-        end_ts = frames_to_ts(ts_to_frames(end))
+        start_ts = frames_to_ts(ts_to_frames(start, fps), fps)
+        end_ts = frames_to_ts(ts_to_frames(end, fps), fps)
         for pl, prod_id in ((a1_playlist, audio_chain_id), (v1_playlist, video_chain_id)):
             entry = ET.SubElement(
                 pl, "entry", {"producer": prod_id, "in": start_ts, "out": end_ts}
@@ -303,10 +429,10 @@ def populate_sequence(
         prop = ET.SubElement(entry, "property", {"name": "kdenlive:id"})
         prop.text = title_kid
 
-    out_ts = frames_to_ts(total_frames - 1) if total_frames > 0 else "00:00:00.000"
+    out_ts = frames_to_ts(total_frames - 1, fps) if total_frames > 0 else "00:00:00.000"
     seq_tractor.set("out", out_ts)
     set_prop(seq_tractor, "kdenlive:maxduration", str(total_frames))
-    set_prop(seq_tractor, "kdenlive:duration", frames_to_ts(total_frames))
+    set_prop(seq_tractor, "kdenlive:duration", frames_to_ts(total_frames, fps))
 
     zone_out = str(total_frames)
     set_prop(seq_tractor, "kdenlive:sequenceproperties.zonein", "0")
@@ -389,32 +515,43 @@ def render_sequences(
     tree: ET.ElementTree,
     targets: list[tuple[str, str, int]],
     output_dir: str,
-) -> None:
+    output_file: str,
+    kdenlive_bin: str,
+    fps: int,
+    render_settings: dict,
+) -> bool:
     candidates = [
-        os.path.join(KDENLIVE_BIN, "melt.exe"),
-        os.path.join(KDENLIVE_BIN, "melt-7.exe"),
+        os.path.join(kdenlive_bin, "melt.exe") if kdenlive_bin else None,
+        os.path.join(kdenlive_bin, "melt-7.exe") if kdenlive_bin else None,
+        os.path.join(kdenlive_bin, "melt") if kdenlive_bin else None,
+        os.path.join(kdenlive_bin, "melt-7") if kdenlive_bin else None,
         shutil.which("melt"),
-        r"C:\Program Files\kdenlive\bin\melt.exe",
+        shutil.which("melt-7"),
     ]
     melt = next((p for p in candidates if p and os.path.isfile(p)), None)
     if not melt:
         raise FileNotFoundError(
-            "melt.exe not found. Update KDENLIVE_BIN at the top of the script."
+            "melt executable not found. Update 'kdenlive_bin' in your config JSON."
         )
 
+    if not output_dir:
+        raise ValueError("Config 'render_dir' must be set when 'render_sequences' is true.")
+
+    output_dir = os.path.abspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
-    work_dir = os.path.dirname(os.path.abspath(OUTPUT_FILE))
+    work_dir = os.path.dirname(os.path.abspath(output_file))
     temp_mlt = os.path.join(work_dir, "_temp_render.mlt")
 
     env = os.environ.copy()
     env["PATH"] = os.path.dirname(melt) + os.pathsep + env.get("PATH", "")
 
+    out_format = render_settings["format"].lstrip(".")
     all_ok = True
     try:
         for seq_name, seq_id, total_frames in targets:
             temp_tree = copy.deepcopy(tree)
             temp_root = temp_tree.getroot()
-            out_ts = frames_to_ts(max(0, total_frames - 1))
+            out_ts = frames_to_ts(max(0, total_frames - 1), fps)
 
             temp_elements = {el.get("id"): el for el in temp_root if el.get("id")}
             seq_el = temp_elements.get(seq_id)
@@ -445,10 +582,10 @@ def render_sequences(
 
             temp_tree.write(temp_mlt, encoding="utf-8", xml_declaration=True)
 
-            out_mp4 = os.path.join(output_dir, f"{seq_name}.mp4").replace("\\", "/")
+            out_video = os.path.join(output_dir, f"{seq_name}.{out_format}").replace("\\", "/")
             last_frame = max(0, total_frames - 1)
 
-            print(f"\nRendering {seq_name} -> {out_mp4} (frames 0-{last_frame})...")
+            print(f"\nRendering {seq_name} -> {out_video} (frames 0-{last_frame})...")
             subprocess.run(
                 [
                     melt,
@@ -458,18 +595,18 @@ def render_sequences(
                     "in=0",
                     f"out={last_frame}",
                     "-consumer", "avformat",
-                    f"target={out_mp4}",
+                    f"target={out_video}",
                     "real_time=-1",
                     "terminate_on_pause=1",
-                    "f=mp4",
-                    "vcodec=libx264",
-                    "crf=20",          # Lower = higher quality/bigger file (18-23 is typical)
-                    "preset=medium",   # faster / medium / slow
-                    "acodec=aac",
-                    "ab=160k",
-                    "pix_fmt=yuv420p",
-                    "movflags=+faststart",
-                    "threads=0",
+                    f"f={out_format}",
+                    f"vcodec={render_settings['vcodec']}",
+                    f"crf={render_settings['crf']}",
+                    f"preset={render_settings['preset']}",
+                    f"acodec={render_settings['acodec']}",
+                    f"ab={render_settings['audio_bitrate']}",
+                    f"pix_fmt={render_settings['pix_fmt']}",
+                    f"movflags={render_settings['movflags']}",
+                    f"threads={render_settings['threads']}",
                 ],
                 stdin=subprocess.DEVNULL,
                 cwd=work_dir,
@@ -477,38 +614,79 @@ def render_sequences(
                 check=True,
             )
 
-            size = os.path.getsize(out_mp4) if os.path.exists(out_mp4) else 0
+            size = os.path.getsize(out_video) if os.path.exists(out_video) else 0
             if size < 100_000:
                 all_ok = False
-                print(f"WARNING: {out_mp4} is tiny ({size / 1024:.1f} KB) — likely only header/1 frame.")
+                print(f"WARNING: {out_video} is tiny ({size / 1024:.1f} KB) — likely only header/1 frame.")
             else:
-                print(f"Saved {out_mp4} ({size / (1024 * 1024):.1f} MB)")
+                print(f"Saved {out_video} ({size / (1024 * 1024):.1f} MB)")
     finally:
         if all_ok and os.path.exists(temp_mlt):
             os.remove(temp_mlt)
 
+    return all_ok
+
 
 def main():
-    tree = ET.parse(INPUT_FILE)
+    parser = argparse.ArgumentParser(
+        description="Build Kdenlive short-video sequences and optionally render them."
+    )
+    parser.add_argument(
+        "sequences_file",
+        nargs="?",
+        help="Optional path to a sequences JSON file (overrides 'sequences_file' in config.json).",
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        default=DEFAULT_CONFIG_FILE,
+        help=f"Path to the config JSON file (default: {DEFAULT_CONFIG_FILE}).",
+    )
+    args = parser.parse_args()
+
+    config = load_config(args.config)
+    fps = config["fps"]
+    input_file = config["input_file"]
+    output_file = config["output_file"]
+    video_resource = config["video_resource"]
+    sequence_template_name = config["sequence_template_name"]
+    overlay_template_name = config["overlay_template_name"]
+    should_render = config["render_sequences"]
+    delete_output_after_render = config["delete_output_project_after_render"]
+    render_dir = config["render_dir"]
+    kdenlive_bin = config["kdenlive_bin"]
+    render_settings = config["render_settings"]
+    sequences_file = args.sequences_file or config["sequences_file"]
+
+    sequences = load_sequences(sequences_file)
+
+    tree = ET.parse(input_file)
     root = tree.getroot()
+    project_root = os.path.dirname(os.path.abspath(input_file)).replace("\\", "/")
+    root.set("root", project_root)
     elements = {el.get("id"): el for el in root if el.get("id")}
 
     main_bin = root.find("playlist[@id='main_bin']")
     base_seq = next(
-        t for t in root.findall("tractor") if get_prop(t, "kdenlive:clipname") == "Sequence 1"
+        (t for t in root.findall("tractor") if get_prop(t, "kdenlive:clipname") == sequence_template_name),
+        None,
     )
+    if base_seq is None:
+        raise ValueError(
+            f"Sequence template '{sequence_template_name}' not found in '{input_file}'."
+        )
 
     # Use the video if it's already in the Project Bin; otherwise import it
-    normalized_res = VIDEO_RESOURCE.replace("\\", "/")
+    normalized_res = video_resource.replace("\\", "/")
     base_chain = next(
         (c for c in root.findall("chain") if get_prop(c, "resource") == normalized_res),
         None,
     )
     if base_chain is None:
-        video_path = resolve_video_path(INPUT_FILE, VIDEO_RESOURCE)
-        video_frames = get_video_frames(video_path, SEQUENCES, FPS)
+        video_path = resolve_video_path(input_file, video_resource)
+        video_frames = get_video_frames(video_path, sequences, fps, kdenlive_bin)
         base_chain, video_out_ts = create_video_chain(
-            root, VIDEO_RESOURCE, video_path, video_frames
+            root, video_resource, video_path, video_frames, fps
         )
         root.insert(list(root).index(main_bin), base_chain)
         ET.SubElement(
@@ -516,10 +694,10 @@ def main():
             "entry",
             {"in": "00:00:00.000", "out": video_out_ts, "producer": base_chain.get("id")},
         )
-        print(f"Imported video: {VIDEO_RESOURCE} ({video_out_ts})")
+        print(f"Imported video: {video_resource} ({video_out_ts})")
 
     base_title = next(
-        (p for p in root.findall("producer") if get_prop(p, "kdenlive:clipname") == OVERLAY_TEMPLATE_NAME),
+        (p for p in root.findall("producer") if get_prop(p, "kdenlive:clipname") == overlay_template_name),
         None,
     )
     clip_kid = get_prop(base_chain, "kdenlive:id")
@@ -538,19 +716,19 @@ def main():
     open_seqs = [u for u in open_seqs if u]
     render_targets = []
 
-    for idx, (seq_name, cfg) in enumerate(SEQUENCES.items()):
+    for idx, (seq_name, cfg) in enumerate(sequences.items()):
         cuts = cfg["cuts"]
         text = cfg.get("text")
-        total_frames = calc_total_frames(cuts)
+        total_frames = calc_total_frames(cuts, fps)
 
         overlay = None
         if text is not None:
             if base_title is None:
-                raise ValueError(f"Title template '{OVERLAY_TEMPLATE_NAME}' not found in Project Bin.")
+                raise ValueError(f"Title template '{overlay_template_name}' not found in Project Bin.")
             dur_sec = cfg.get("overlay_duration")
-            overlay_frames = total_frames if dur_sec is None else round(dur_sec * FPS)
+            overlay_frames = total_frames if dur_sec is None else round(dur_sec * fps)
             title_el, title_id, title_kid, title_out_ts = clone_title_producer(
-                root, base_title, f"Overlay - {seq_name}", text, overlay_frames
+                root, base_title, f"{overlay_template_name} - {seq_name}", text, overlay_frames, fps
             )
             insert_idx = list(root).index(root.find("playlist"))
             root.insert(insert_idx, title_el)
@@ -566,7 +744,7 @@ def main():
             set_prop(seq_tractor, "kdenlive:clipname", seq_name)
             a1, v1, v2 = get_track_playlists(seq_tractor, elements)
             out_ts = populate_sequence(
-                seq_tractor, a1, v1, v2, audio_chain_id, video_chain_id, clip_kid, cuts, overlay
+                seq_tractor, a1, v1, v2, audio_chain_id, video_chain_id, clip_kid, cuts, overlay, fps
             )
             for entry in main_bin.findall("entry"):
                 if entry.get("producer") == seq_tractor.get("id"):
@@ -587,7 +765,7 @@ def main():
             )
             a1, v1, v2 = get_track_playlists(new_seq, elements)
             out_ts = populate_sequence(
-                new_seq, a1, v1, v2, audio_chain_id, video_chain_id, clip_kid, cuts, overlay
+                new_seq, a1, v1, v2, audio_chain_id, video_chain_id, clip_kid, cuts, overlay, fps
             )
             bin_idx = list(root).index(main_bin)
             for offset, el in enumerate(new_elements):
@@ -604,12 +782,24 @@ def main():
     set_prop(main_bin, "kdenlive:docproperties.opensequences", ";".join(open_seqs))
 
     ET.indent(tree, space=" ")
-    tree.write(OUTPUT_FILE, encoding="utf-8", xml_declaration=True)
-    print(f"Done! Saved {len(SEQUENCES)} sequences to {OUTPUT_FILE}")
+    tree.write(output_file, encoding="utf-8", xml_declaration=True)
+    print(f"Done! Saved {len(sequences)} sequences to {output_file}")
 
-    if RENDER_SEQUENCES:
-        render_sequences(tree, render_targets, RENDER_DIR)
-        print("All renders complete!")
+    if should_render:
+        all_ok = render_sequences(
+            tree, render_targets, render_dir, output_file, kdenlive_bin, fps, render_settings
+        )
+        if all_ok:
+            if (
+                delete_output_after_render
+                and os.path.exists(output_file)
+                and os.path.abspath(output_file) != os.path.abspath(input_file)
+            ):
+                os.remove(output_file)
+                print(f"Removed temporary project file: {output_file}")
+            print("All renders complete!")
+        else:
+            print(f"Some renders had warnings; kept {output_file} for inspection.")
 
 
 if __name__ == "__main__":

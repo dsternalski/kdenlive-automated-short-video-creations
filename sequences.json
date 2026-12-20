@@ -1,0 +1,23 @@
+{
+  "001": {
+    "cuts": [
+      ["00:00:03.000", "00:00:13.000"]
+    ],
+    "text": "Line 1 for clip 001\nLine 2 goes here",
+    "overlay_duration": 5.0
+  },
+  "002": {
+    "cuts": [
+      ["00:00:00.000", "00:00:07.000"]
+    ],
+    "text": "Overlay for clip 002",
+    "overlay_duration": null
+  },
+  "003": {
+    "cuts": [
+      ["00:00:10.000", "00:00:18.000"]
+    ],
+    "text": "Overlay for clip 003",
+    "overlay_duration": null
+  }
+}

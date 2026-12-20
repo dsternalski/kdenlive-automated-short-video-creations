@@ -1,0 +1,11 @@
+# Local configuration with machine-specific paths
+config.json
+
+# Generated Kdenlive output, rendered videos, and temporary render files
+edited.kdenlive
+_temp_render.mlt
+output/
+
+# Python cache
+__pycache__/
+*.pyc

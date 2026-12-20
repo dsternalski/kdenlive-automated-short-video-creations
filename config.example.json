@@ -1,0 +1,24 @@
+{
+  "fps": 30,
+  "input_file": "Edits.kdenlive",
+  "output_file": "edited.kdenlive",
+  "sequences_file": "sequences.json",
+  "video_resource": "Festive-Cat.mp4",
+  "sequence_template_name": "Sequence 1",
+  "overlay_template_name": "Overlay",
+  "render_sequences": true,
+  "delete_output_project_after_render": true,
+  "render_dir": "output/Festive-Cat",
+  "kdenlive_bin": "C:/path/to/Kdenlive/bin",
+  "render_settings": {
+    "format": "mp4",
+    "vcodec": "libx264",
+    "crf": 20,
+    "preset": "medium",
+    "acodec": "aac",
+    "audio_bitrate": "160k",
+    "pix_fmt": "yuv420p",
+    "movflags": "+faststart",
+    "threads": 0
+  }
+}
